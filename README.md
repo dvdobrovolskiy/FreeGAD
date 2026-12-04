@@ -6,10 +6,13 @@ https://dobrovolskiy.com/go/freegad-win?src=github (latest installer) · Free, A
 <!-- TODO: hero screenshot of the docked chat panel next to a model (resources/media/hero.png)
      and a 20-second GIF: sketch -> constraint -> measure -> edit with the confirmation dialog -->
 
-A persistent, in-CAD AI agent. Literally does work for you. Direct prompt to 3D models conversion, any 3D manipulation by prompt. Ask questions about the active document, run engineering
-calculations, and (with confirmation) modify the model — all from a docked chat panel.
+A persistent AI agent inside FreeCAD, making one more profession obsolete. Ask it to model a mounting plate from a sketch, measure the hole spacing, or change a dimension. Review the proposed edit in the docked chat panel and see the result in your active document.
 Backed by the Claude API (`claude-opus-5` by default) — or any OpenAI-compatible API (OpenAI,
 OpenRouter, a local server) — with a tool-use loop over the **live** FreeCAD document. Works with FreeCAD 1.0 and 1.1 on Windows.
+
+**Other plugins in the GAD family**
+
+[AutoGAD for AutoCAD](https://github.com/dvdobrovolskiy/AutoGAD) · [ArchiGAD for Archicad](https://github.com/dvdobrovolskiy/ArchiGAD) · [KiGAD for KiCad](https://github.com/dvdobrovolskiy/KiGAD) · [RevitGAD for Revit](https://github.com/dvdobrovolskiy/RevitGAD)
 
 Cost & context
 - Prompt caching — two cache breakpoints: one on the system prompt (persona + document snapshot), one on the conversation tail. Each tool iteration re-reads the growing history at 1/10 price; data showed 99.99 % of input tokens served from cache.
