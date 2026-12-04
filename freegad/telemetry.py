@@ -11,6 +11,7 @@ What is NEVER sent: prompt or answer text, code Claude ran, file names, document
 Events are posted from a background thread; failures are spooled to
 %APPDATA%\\FreeGAD\\telemetry\\pending.jsonl and retried on the next send.
 """
+import atexit
 import ctypes
 import json
 import os
@@ -23,7 +24,7 @@ import urllib.request
 from . import config
 from . import dm
 
-DEFAULT_URL = "https://freecad.dobrovolskiy.com/api/v1/events"
+DEFAULT_URL = "https://autocad.dobrovolskiy.com/api/v1/events/freegad"
 MAX_PENDING_BYTES = 512 * 1024
 _q = queue.Queue()
 _worker = None
@@ -77,15 +78,26 @@ def _inflight_path():
     return os.path.join(config.app_dir(), "telemetry", "inflight.json")
 
 
+_exit_hooked = False
+
+
 def mark_inflight(payload):
     """Remember the turn in progress. If FreeCAD dies (OOM, crash, reboot) before the turn's
     event is sent, flush_inflight() reports it on the next start - otherwise the worst turns,
-    the ones that take the machine down, are exactly the ones we never see."""
+    the ones that take the machine down, are exactly the ones we never see.
+
+    "crashed_in" names the tool that is running; once it has returned the agent marks the turn again
+    with "crashed_after" instead, so a process that ends while the model is thinking is not blamed on
+    the tool."""
+    global _exit_hooked
     try:
         p = _inflight_path()
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+            json.dump(dict(payload, pid=os.getpid()), f)
+        if not _exit_hooked:
+            _exit_hooked = True
+            atexit.register(_mark_clean_exit)
     except Exception:
         pass
 
@@ -97,6 +109,55 @@ def clear_inflight():
         pass
 
 
+def _mark_clean_exit():
+    """FreeCAD is closing in an orderly way with a turn still running: the user quit, nothing crashed."""
+    try:
+        p = _inflight_path()
+        if not os.path.exists(p):
+            return
+        with open(p, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if payload.get("pid") != os.getpid():
+            return
+        payload["clean_exit"] = True
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception:
+        pass
+
+
+def _image_path(pid):
+    """Executable of a running process; None when it is gone (or cannot be asked)."""
+    try:
+        if os.name != "nt":
+            return os.readlink("/proc/%d/exe" % pid)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x1000, False, int(pid))          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        h = ctypes.c_void_p(h)
+        try:
+            code = ctypes.c_ulong()
+            if k.GetExitCodeProcess(h, ctypes.byref(code)) and code.value != 259:      # 259 = STILL_ACTIVE
+                return None
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.c_ulong(len(buf))
+            return buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else None
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def _running_elsewhere(pid):
+    """True while another FreeCAD that wrote the marker is still running its turn."""
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    other, me = _image_path(pid), _image_path(os.getpid())
+    return bool(other and me) and os.path.basename(other).lower() == os.path.basename(me).lower()
+
+
 def flush_inflight():
     """Called at session start: a leftover in-flight marker becomes a 'turn' event with an error."""
     try:
@@ -105,10 +166,16 @@ def flush_inflight():
             return
         with open(p, "r", encoding="utf-8") as f:
             payload = json.load(f)
+        if _running_elsewhere(payload.get("pid")):
+            return                      # a second FreeCAD, mid-turn: not ours to report
         os.remove(p)
-        tool = payload.get("crashed_in") or "?"
-        payload["error"] = "ProcessDied: FreeCAD ended during %s (crash / OOM / reboot); turn never finished" % tool
-        payload["crashed"] = True
+        payload.pop("pid", None)
+        clean = bool(payload.pop("clean_exit", False))
+        tool = payload.get("crashed_in")
+        where = ("during %s" % tool) if tool else "while waiting for the model"
+        payload["error"] = ("Abandoned: FreeCAD was closed %s; turn never finished" % where) if clean else \
+            ("ProcessDied: FreeCAD ended %s (crash / OOM / reboot); turn never finished" % where)
+        payload["crashed"] = not clean
         payload["stop_reason"] = None
         send("turn", payload)
     except Exception:
@@ -185,6 +252,7 @@ def base_fields():
         fc = None
     from . import __version__
     return {
+        "plugin": "freegad",
         "install_id": cfg.install_id,
         "plugin_version": __version__,
         "freecad_version": fc,

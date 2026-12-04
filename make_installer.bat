@@ -18,10 +18,8 @@ set VERSION=%MAJOR%.%MINOR%.%PATCH%
 echo Building FreeGAD installer version %VERSION%
 
 rem Keep package.xml / freegad/__init__.py / ui.py in sync with version.txt
-powershell -NoProfile -Command ^
-  "(Get-Content package.xml) -replace '<version>.*</version>', '<version>%VERSION%</version>' | Set-Content package.xml;" ^
-  "(Get-Content freegad\__init__.py) -replace '__version__ = \".*\"', '__version__ = \"%VERSION%\"' | Set-Content freegad\__init__.py;" ^
-  "(Get-Content freegad\ui.py) -replace 'VERSION = \".*\"', 'VERSION = \"%VERSION%\"' | Set-Content freegad\ui.py"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stamp-version.ps1" -Version %VERSION%
+if errorlevel 1 exit /b 1
 
 rem Locate Inno Setup compiler
 set ISCC=

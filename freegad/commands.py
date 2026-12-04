@@ -37,20 +37,9 @@ class FreeGAD_Chat(_Cmd):
         ui.show_chat()
 
 
-class FreeGAD_ApiKey(_Cmd):
-    menu = "Set API key…"
-    tip = "Set or change the API key (Anthropic or OpenAI-compatible)"
-    icon = "key.svg"
-
-    def Activated(self):
-        from . import ui
-        d = ui.ApiKeyDialog(Gui.getMainWindow())
-        ui.run_dialog(d)
-
-
 class FreeGAD_Settings(_Cmd):
     menu = "Settings…"
-    tip = "Provider, model, effort, max tokens, auto-approve"
+    tip = "Provider, API key, model, effort, max tokens, auto-approve, MCP server"
     icon = "settings.svg"
 
     def Activated(self):
@@ -70,6 +59,17 @@ class FreeGAD_Memory(_Cmd):
         ui.run_dialog(d)
 
 
+class FreeGAD_Mcp(_Cmd):
+    menu = "Claude Code…"
+    tip = "Let Claude Code drive this FreeCAD: status of the local MCP server and the registration command"
+    icon = "mcp.svg"
+
+    def Activated(self):
+        from . import ui
+        d = ui.McpDialog(Gui.getMainWindow())
+        ui.run_dialog(d)
+
+
 class FreeGAD_Reset(_Cmd):
     menu = "Reset conversation"
     tip = "Forget the current chat and re-read the document"
@@ -80,12 +80,12 @@ class FreeGAD_Reset(_Cmd):
         ui.show_chat().on_reset()
 
 
-_COMMANDS = ["FreeGAD_Chat", "FreeGAD_ApiKey", "FreeGAD_Settings", "FreeGAD_Memory", "FreeGAD_Reset"]
+_COMMANDS = ["FreeGAD_Chat", "FreeGAD_Settings", "FreeGAD_Memory", "FreeGAD_Mcp", "FreeGAD_Reset"]
 
 Gui.addCommand("FreeGAD_Chat", FreeGAD_Chat())
-Gui.addCommand("FreeGAD_ApiKey", FreeGAD_ApiKey())
 Gui.addCommand("FreeGAD_Settings", FreeGAD_Settings())
 Gui.addCommand("FreeGAD_Memory", FreeGAD_Memory())
+Gui.addCommand("FreeGAD_Mcp", FreeGAD_Mcp())
 Gui.addCommand("FreeGAD_Reset", FreeGAD_Reset())
 
 
@@ -148,9 +148,24 @@ def _add_global_menu():
         App.Console.PrintWarning("FreeGAD: could not add global menu: %s\n" % ex)
 
 
+def _start_mcp():
+    """Local MCP server for Claude Code, if enabled in Settings (needs the GUI thread and QApplication)."""
+    try:
+        from . import config as _config
+        from . import ui as _ui
+        cfg = _config.Config.load()
+        if cfg.mcp:
+            _ui.apply_mcp(cfg)
+            if not _ui.mcp_mod.running():
+                App.Console.PrintWarning("FreeGAD: the MCP server did not start: %s\n" % _ui.mcp_mod.last_error())
+    except Exception as ex:
+        App.Console.PrintWarning("FreeGAD: MCP server: %s\n" % ex)
+
+
 try:
     from PySide import QtCore as _QtCore
     _QtCore.QTimer.singleShot(1500, _add_global_menu)
+    _QtCore.QTimer.singleShot(2000, _start_mcp)
 except Exception:
     pass
 

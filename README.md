@@ -16,7 +16,7 @@ OpenRouter, a local server) — with a tool-use loop over the **live** FreeCAD d
 
 Cost & context
 - Prompt caching — two cache breakpoints: one on the system prompt (persona + document snapshot), one on the conversation tail. Each tool iteration re-reads the growing history at 1/10 price; data showed 99.99 % of input tokens served from cache.
-- Per-turn cost line — after each answer: API calls, uncached input, cache-read, cache-write, output tokens and an estimated $ (list prices per model; OpenRouter's real cost when available), plus a running session total.
+- Per-turn cost line — after each answer: API calls, uncached input, cache-read, cache-write, output tokens and an estimated $ (list prices per model, or the price you entered in Settings; OpenRouter's real cost when available), plus a running session total. Cache counts are read whichever way the server reports them: `prompt_tokens_details.cached_tokens` (OpenAI, OpenRouter, Groq), `prompt_cache_hit_tokens` (DeepSeek) or `cache_read_input_tokens` (LiteLLM and other proxies). Against api.openai.com every request of a conversation carries the same `prompt_cache_key`, so the tool iterations of a turn land on the same cache.
 - History compaction — at the start of each turn, tool results from earlier turns are shrunk to 600 chars and old screenshots dropped; single tool results are capped at 14k chars.
 - Persona guidance — the model is told to plan explore → act → verify as three run_python calls, not five, and take at most one screenshot per edit cycle.
 
@@ -27,6 +27,7 @@ Safety of run_python
 
 Chat UI
 - Image attachments — paste screenshots/images from the clipboard or drop image files into the input; shown as thumbnails, downscaled to 1568 px, JPEG fallback for big photos, sent with the prompt.
+- PDF attachments — drop a PDF anywhere on the panel or pick it with **Attach…**, type a prompt ("model this bracket from the drawing", "list the dimensions on page 2") and send; the file goes to the model as a native document block (Anthropic `document`, OpenAI-compatible `file` part - OpenAI and OpenRouter accept it), so it reads the text and sees each page. Up to 30 MB / 100 pages per file.
 
 What AI can do inside FreeCAD:
 
@@ -44,6 +45,8 @@ What AI can do inside FreeCAD:
   (conventions, printer, materials, how you like answers) and per-document notes (design intent,
   which sketch drives what). Documents are keyed by their `Uid`, so notes survive renames/moves.
   Nothing is written into the `.FCStd`.
+- **Be driven from Claude Code** — a local MCP server exposes the same tools (plus new / open /
+  save document) to Claude Code or any MCP client on the PC; see below.
 
 ## What it can't do (yet)
 
@@ -91,8 +94,9 @@ the provider in the key dialog or in Settings; both keys can be stored, so switc
 setting (effort is sent to OpenAI-compatible APIs as `reasoning_effort`). A key is needed once per
 Windows user. Set or change it any time:
 
-- inside FreeCAD: **FreeGAD → Set API key…** (or the **Key** button in the chat panel) — has a
-  *Test* button that checks the key against the API;
+- inside FreeCAD: **FreeGAD → Settings…** (or the **Settings** button in the chat panel): pick the
+  provider, paste the key, *Test* checks it against the API without spending tokens, *Save* stores it;
+  the panel opens this dialog by itself when you send a question without a key;
 - `install.ps1 -SetKey`;
 - or the `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` environment variables (used when nothing is stored).
 
@@ -100,10 +104,59 @@ It is stored DPAPI-encrypted for the current Windows user in `%APPDATA%\FreeGAD\
 (`apiKeyEnc` / `openaiApiKeyEnc`, plus `provider`, `openaiModel`, `openaiBaseUrl`). A plain `apiKey`
 field written by hand is encrypted on first load.
 
+The Anthropic endpoint is fixed, so editing the base URL in either dialog (or saving a custom URL with a
+non-`sk-ant-` key, also from the installer) switches the provider to OpenAI-compatible automatically.
+
 ## Settings
 
-**FreeGAD → Settings…**: provider (Anthropic / OpenAI-compatible + base URL), model, effort
-(`low`…`max`), max output tokens, server-side refusal fallback (Anthropic), auto-approve. Stored in `%APPDATA%\FreeGAD\config.json`.
+**FreeGAD → Settings…**: provider (Anthropic / OpenAI-compatible + base URL), its API key, model, effort
+(`low`…`max`), max output tokens, model price, server-side refusal fallback (Anthropic), auto-approve,
+script time limit, memory guard, usage data, local MCP server. Stored in `%APPDATA%\FreeGAD\config.json`.
+
+**Model price** (`openaiPrices`) — list prices of OpenAI-compatible models FreeGAD does not know, in US
+dollars per million tokens (input, output, cached input), entered for the model shown in the Model box. The
+footer under each answer then shows the money spent this turn and this session instead of *cost n/a*.
+OpenAI and Anthropic models have built-in prices; OpenRouter reports the real cost itself.
+
+## Claude Code and other MCP clients
+
+FreeGAD can also be driven from outside FreeCAD: it runs a local **MCP server** (Model Context
+Protocol, Streamable HTTP transport) that exposes every chat tool plus `new_document`,
+`open_document` and `save_document`. Claude Code in a terminal can then model, measure, screenshot
+and save `.FCStd` / STEP / STL in the FreeCAD that is running on the same PC, and verify what it
+produced.
+
+1. **Settings… → Local MCP server** (or `"mcp": true` in `config.json`), save. The Report view
+   prints `MCP server listening on http://127.0.0.1:7712/mcp`.
+2. **FreeGAD → Claude Code…** shows and copies the registration line:
+   ```
+   claude mcp add --transport http freegad http://127.0.0.1:7712/mcp --header "Authorization: Bearer <token>"
+   ```
+   Paste it into a terminal once (`-s user` makes it available in every folder). `claude mcp remove
+   freegad` undoes it.
+3. In Claude Code, `/mcp` shows `freegad` connected. Ask for things like *"open C:\work\bracket.FCStd
+   in FreeCAD and list the objects"* or *"model a 40 × 20 × 5 mm plate with four M4 holes in the active
+   document, screenshot it and export it as plate.step"*. The tools act on the **active** document of
+   the running FreeCAD.
+
+What applies:
+- **Loopback only, token required.** The server binds to 127.0.0.1, every request must carry the
+  bearer token from `config.json` (`mcpToken`, generated on first run), and requests with an
+  `Origin` header are refused, so a web page cannot reach it. Delete `mcpToken` from the file to
+  get a new one (then register again).
+- **The same confirmation dialogs.** Write tools pop *FreeGAD wants to: …* in FreeCAD unless
+  Auto-approve is on; a declined call returns *User declined* to the client. `save_document` always
+  asks. Every call is logged in the Report view (`FreeGAD MCP: run_python ok (120 ms)`).
+- **One thing at a time.** Calls run one after another on FreeCAD's GUI thread. While a chat turn
+  runs in the panel, calls from outside are refused with an error, and vice versa.
+- **Memory is shared** with the chat: `remember` / `forget` from Claude Code write the same notes.
+- `mcpPort` in `config.json` changes the port (default 7712); if it is busy the Report view says so
+  at start-up and **Claude Code…** shows the reason.
+
+The server is `freegad/mcp.py` on the standard library's `http.server` (nothing to pip-install into
+FreeCAD's Python). It answers `initialize`, `ping`, `tools/list` and `tools/call` with plain JSON
+(no SSE, no sessions, no batches), which is all Claude Code needs. AutoGAD has the same server for
+AutoCAD, so one Claude Code session can move a design between the two.
 
 ## Memory
 
@@ -127,11 +180,12 @@ plugin/FreeCAD/OS versions, object count — keyed by a random `installId`. Neve
 answers, code, file names, document contents, the API key.
 Events that fail to send are spooled in `%APPDATA%\FreeGAD\telemetry\` (≤ 512 KB) and retried.
 A turn that dies with the FreeCAD process (crash, out-of-memory, reboot) is reported on the next
-start as a turn with a `ProcessDied` error.
+start as a turn with a `ProcessDied` error; one that was still running when FreeCAD was closed
+normally is reported as `Abandoned`.
 
 > **Anonymous usage statistics.** With the same switch on, the addon also sends a random install id,
 > its version, OS version and which features are used (event names and counts: first run, session,
-> turn, settings saved, memory note saved) to dobrovolskiy.com so I can see what to improve. It never
+> turn, settings saved, memory note saved, MCP tool call) to dobrovolskiy.com so I can see what to improve. It never
 > sends file names, file contents, prompts, answers, or anything typed. Turn it off with
 > **Settings… → Collect anonymous usage data**, or set `"enabled": false` in
 > `%APPDATA%\FreeGAD\metrics.json`, or set the environment variable `DM_DISABLE=1`.
@@ -142,10 +196,7 @@ as one grows FreeCAD's memory by more than half of the machine's RAM or leaves l
 a runaway boolean/tessellation loop can otherwise push Windows into swapping so hard that only a
 reboot helps. Untick the guard only if a job legitimately needs that much memory.
 
-Backend + dashboard: `server/` (FastAPI + SQLite, SvelteKit static build) at
-https://freecad.dobrovolskiy.com (login required). Deploy with `deploy-server.ps1`
-(`-SetPassword` to change the dashboard password, `-Logs` to tail). Data lives in the
-`freegad_freegad_data` Docker volume on the VPS.
+The [family dashboard](https://autocad.dobrovolskiy.com/) shows anonymous turns, sessions and errors. Select **FreeGAD** for this plugin. Existing installations can keep posting to the FreeCAD hostname. The collector reads the original FreeGAD database volume. The maintained backend and deployment scripts live in [GAD](../GAD/README.md).
 
 ## Layout
 
@@ -155,10 +206,13 @@ freegad/agent.py         Claude tool-use loop, one conversation per document, pr
 freegad/tools.py         tool schemas + executors (run on the GUI thread)
 freegad/context.py       compact document snapshot / object detail
 freegad/memory.py        persistent notes (user + per-document)
-freegad/client.py        raw HTTP client for POST /v1/messages (stdlib only)
+freegad/client.py        raw HTTP clients (stdlib only): Anthropic /v1/messages, OpenAI-compatible Chat Completions (streamed)
+freegad/errors.py        turns API / network failures into an explanation the user can act on
 freegad/config.py        config.json, DPAPI-encrypted key, installer key hand-off
-freegad/telemetry.py     per-turn LLM metrics -> freecad.dobrovolskiy.com; freegad/dm.py usage counts -> dobrovolskiy.com
-freegad/ui.py            chat dock, API key / settings / memory dialogs, worker thread
+freegad/telemetry.py     per-turn LLM metrics -> autocad.dobrovolskiy.com; freegad/dm.py usage counts -> dobrovolskiy.com
+freegad/ui.py            chat dock, API key / settings / memory / Claude Code dialogs, worker thread
+freegad/mcp.py           local MCP server (Streamable HTTP on http.server, loopback + bearer token) so Claude Code can use the tools
+tests/run_tests.py       runs outside FreeCAD (stubbed App module): MCP server, OpenAI-compatible client against a mock server, history repair
 install.ps1              dev install / key management
 Installer.iss            Inno Setup script; make_installer.bat builds FreeGADSetup.exe
 ```
@@ -168,7 +222,20 @@ embedded Python and pip-installing into it is fragile across versions.
 
 ## Troubleshooting
 
-- *"No API key set"* — FreeGAD → Set API key….
+- *"No API key set"* — FreeGAD → Settings…, paste the key, Save.
+- **Error:** in the chat — the first lines say what is wrong and which button fixes it (a model id the
+  service does not have, a base URL that is not an API, a key that belongs to another service, no
+  credits, a conversation too large for the model…); the quoted line below is the server's own reply
+  (the Report view has the full trace). Key, base URL and model id must come from the same service:
+  `gpt-5` at `https://api.openai.com/v1` with an OpenAI key, `openai/gpt-5` at
+  `https://openrouter.ai/api/v1` with an `sk-or-…` key, `http://localhost:1234/v1` for LM Studio,
+  `http://localhost:11434/v1` for Ollama.
+- OpenAI-compatible replies are read as a stream, so a long answer is not cut off by a proxy that drops
+  silent connections (only 10 minutes of silence end a request). A server that refuses streaming is
+  retried without it; `"stream": false` in `config.json` always asks for the reply in one piece.
+- Claude Code says `freegad` failed to connect — FreeCAD must be running with the server on
+  (**Settings… → Local MCP server**); **FreeGAD → Claude Code…** shows whether it is running and why
+  not (port busy), and the exact registration line with the current token.
 - Nothing in the FreeGAD menu after install — check the Report view for `FreeGAD loaded`; the
   addon folder must be `%APPDATA%\FreeCAD\Mod\FreeGAD\InitGui.py`.
 - Edits Claude made can be undone with normal **Undo** (each tool call is one transaction).
@@ -176,3 +243,7 @@ embedded Python and pip-installing into it is fragile across versions.
 ## License
 
 AGPL-3.0-or-later. Copyright (C) 2026 Dmitriy Dobrovolskiy. See `LICENSE`; every source file carries an SPDX header.
+
+## Shared development
+
+Consult the [GAD runtime and synchronization workflow](../GAD/README.md) when changing providers, telemetry or another reusable controller.

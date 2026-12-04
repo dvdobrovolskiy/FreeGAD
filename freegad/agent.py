@@ -159,15 +159,25 @@ class Agent:
             return s.user_mem, s.doc_mem
         return memory.Memory.load_user(), (memory.Memory.load_document(doc) if doc else None)
 
-    def ask(self, doc, user_text, output, status, main_call, confirm, images=None):
+    def ask(self, doc, user_text, output, status, main_call, confirm, images=None, attachments=None):
         """One user turn. output(text) streams assistant text; status(text) shows progress.
-        images: optional list of (media_type, base64_data) attached to the prompt."""
+        attachments: optional list of (media_type, base64_data, name) sent with the prompt - images
+        become `image` blocks, application/pdf becomes a `document` block (the model reads the text
+        and sees each page). `images` is the older (media_type, base64_data) form, kept for callers."""
         s = self.state(doc, main_call)
         compact_history(s.history)
-        if images:
-            content = [{"type": "image",
-                        "source": {"type": "base64", "media_type": mt, "data": data}}
-                       for mt, data in images]
+        atts = [(mt, data, None) for mt, data in (images or [])] + list(attachments or [])
+        if atts:
+            content = []
+            for mt, data, name in atts:
+                src = {"type": "base64", "media_type": mt, "data": data}
+                if mt == "application/pdf":
+                    block = {"type": "document", "source": src}
+                    if name:
+                        block["title"] = name
+                else:
+                    block = {"type": "image", "source": src}
+                content.append(block)
             if user_text:
                 content.append({"type": "text", "text": user_text})
             s.history.append({"role": "user", "content": content})
@@ -184,29 +194,40 @@ class Agent:
         try:
             self._run(s, env, m, output, status, main_call)
         except Exception as ex:
-            m.error = type(ex).__name__ + ": " + str(ex)[:200]
+            # API errors keep the "Exception: <api> API <status>: ..." form the statistics have grouped by since 1.0
+            m.error = "HTTP" + str(ex.status) if isinstance(ex, claude.ApiError) else type(ex).__name__
             raise
         finally:
             telemetry.clear_inflight()
             telemetry.send("turn", m.payload())
-            cost = m.cost_usd if m.has_cost else \
-                estimate_cost(self.cfg.model, m.input_tokens, m.output_tokens, m.cache_read, m.cache_create)
+            user_price = self.cfg.price_for(self.cfg.model)   # entered in Settings for models the table does not know
+            if m.has_cost:
+                cost = m.cost_usd
+            elif user_price is not None:
+                cost = user_price.cost(m.input_tokens, m.output_tokens, m.cache_read, m.cache_create)
+            else:
+                cost = estimate_cost(self.cfg.model, m.input_tokens, m.output_tokens, m.cache_read, m.cache_create)
             if cost is not None:
                 self.session_cost += cost
                 cost_txt = "≈ ${:.2f} this turn, ${:.2f} this session".format(cost, self.session_cost)
             else:
-                cost_txt = "cost n/a (no list price known for %s)" % self.cfg.model
+                cost_txt = "cost n/a (no list price known for %s - enter it in Settings)" % self.cfg.model
             output("\n\n_{} calls · in {:,} (+{:,} cache-read, {:,} cache-write) · out {:,} · {}_\n".format(
                 m.api_calls, m.input_tokens, m.cache_read, m.cache_create, m.output_tokens, cost_txt))
 
     def _run(self, s, env, m, output, status, main_call):
-        for _ in range(MAX_ITERATIONS):
+        for iteration in range(MAX_ITERATIONS):
             status("Thinking…")
+            claude.repair_history(s.history)   # a turn that broke off mid-tool must not poison every later request
             t_api = time.time()
             try:
                 resp = self.client.create_message(s.system, s.history, self.tools)
             except Exception:
-                s.history.pop()  # drop the user turn so the conversation stays valid for a retry
+                # Before any tool ran the last entry is the question itself: drop it so a retry does not ask
+                # twice. Later it is the tool results, and those stay - without them the tool calls just made
+                # would be left unanswered, which both APIs reject from then on.
+                if iteration == 0 and s.history:
+                    s.history.pop()
                 raise
             m.api((time.time() - t_api) * 1000, resp)
 
@@ -249,6 +270,8 @@ class Agent:
                     m.tool(tname, (time.time() - t0) * 1000, (time.process_time() - c0) * 1000, ok,
                            confirmed=(not declined) if tname in tools.WRITE_TOOLS else None,
                            mem=tools.pop_run_stats())
+                    # The tool is back. If FreeCAD goes away from here on, it was not this tool that took it down.
+                    telemetry.mark_inflight(dict(m.payload(), crashed_after=tname))
                     tool_results.append(tr)
 
             if stop == "refusal":

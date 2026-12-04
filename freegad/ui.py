@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Dmitriy Dobrovolskiy dima@dobrovolskiy.com
 
-"""Qt UI: chat dock, API key dialog, memory dialog, settings dialog. Works on PySide2 and PySide6
-through FreeCAD's `PySide` shim."""
+"""Qt UI: chat dock, settings dialog (provider, API key, model, ...), memory dialog, Claude Code dialog.
+Works on PySide2 and PySide6 through FreeCAD's `PySide` shim."""
 import base64
+import os
 import re
 import threading
 import traceback
@@ -16,9 +17,11 @@ from PySide import QtCore, QtGui, QtWidgets
 from . import agent as agent_mod
 from . import client as claude
 from . import config as config_mod
+from . import errors as errors_mod
 from . import history as history_mod
+from . import mcp as mcp_mod
 
-VERSION = "1.0.4"
+VERSION = "1.0.8"
 
 _dock = None
 _agent = None
@@ -89,162 +92,61 @@ class MainBridge(QtCore.QObject):
 
 # ------------------------------------------------------------------ dialogs
 
-class ApiKeyDialog(QtWidgets.QDialog):
-    """Set / test / remove the key of one provider; saving also makes that provider active."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("FreeGAD - API key")
-        self.setMinimumWidth(560)
-        self.cfg = config_mod.Config.load()
-        lay = QtWidgets.QVBoxLayout(self)
-
-        prov = QtWidgets.QHBoxLayout()
-        prov.addWidget(QtWidgets.QLabel("Provider:"))
-        self.rb_anthropic = QtWidgets.QRadioButton("Anthropic (Claude)")
-        self.rb_openai = QtWidgets.QRadioButton("OpenAI-compatible (OpenAI, OpenRouter, …)")
-        (self.rb_openai if self.cfg.is_openai else self.rb_anthropic).setChecked(True)
-        prov.addWidget(self.rb_anthropic)
-        prov.addWidget(self.rb_openai)
-        prov.addStretch(1)
-        lay.addLayout(prov)
-
-        base_row = QtWidgets.QHBoxLayout()
-        self.base_label = QtWidgets.QLabel("Base URL:")
-        self.base_url = QtWidgets.QComboBox()
-        self.base_url.setEditable(True)
-        self.base_url.addItems(config_mod.KNOWN_BASE_URLS)
-        self.base_url.setCurrentText(self.cfg.openai_base_url)
-        base_row.addWidget(self.base_label)
-        base_row.addWidget(self.base_url, 1)
-        lay.addLayout(base_row)
-
-        self.status = QtWidgets.QLabel("")
-        lay.addWidget(self.status)
-        self.link = QtWidgets.QLabel("")
-        self.link.setOpenExternalLinks(True)
-        lay.addWidget(self.link)
-
-        self.edit = QtWidgets.QLineEdit()
-        self.edit.setEchoMode(QtWidgets.QLineEdit.Password)
-        lay.addWidget(self.edit)
-
-        self.show_cb = QtWidgets.QCheckBox("Show key")
-        self.show_cb.toggled.connect(lambda on: self.edit.setEchoMode(
-            QtWidgets.QLineEdit.Normal if on else QtWidgets.QLineEdit.Password))
-        lay.addWidget(self.show_cb)
-
-        self.msg = QtWidgets.QLabel("")
-        self.msg.setWordWrap(True)
-        lay.addWidget(self.msg)
-
-        btns = QtWidgets.QHBoxLayout()
-        self.test_btn = QtWidgets.QPushButton("Test")
-        self.save_btn = QtWidgets.QPushButton("Save")
-        self.save_btn.setDefault(True)
-        self.remove_btn = QtWidgets.QPushButton("Remove stored key")
-        cancel = QtWidgets.QPushButton("Cancel")
-        for b in (self.test_btn, self.save_btn, self.remove_btn, cancel):
-            btns.addWidget(b)
-        lay.addLayout(btns)
-
-        self.test_btn.clicked.connect(self.on_test)
-        self.save_btn.clicked.connect(self.on_save)
-        self.remove_btn.clicked.connect(self.on_remove)
-        cancel.clicked.connect(self.reject)
-        self.rb_anthropic.toggled.connect(lambda _on: self.refresh())
-        self.refresh()
-
-    def provider(self):
-        return config_mod.PROVIDER_OPENAI if self.rb_openai.isChecked() else config_mod.PROVIDER_ANTHROPIC
-
-    def _base_url(self):
-        return self.base_url.currentText().strip().rstrip("/")
-
-    def _key(self):
-        return self.edit.text().strip()
-
-    def refresh(self):
-        openai = self.provider() == config_mod.PROVIDER_OPENAI
-        self.base_label.setEnabled(openai)
-        self.base_url.setEnabled(openai)
-        self.edit.setPlaceholderText("sk-…" if openai else "sk-ant-…")
-        key, src = self.cfg.key_for(self.provider())
-        env = "OPENAI_API_KEY" if openai else "ANTHROPIC_API_KEY"
-        self.status.setText("No key stored for this provider." if not key else (
-            "A key is stored (encrypted for this Windows user)." if src == "config"
-            else "Using %s from the environment." % env))
-        self.remove_btn.setEnabled(src == "config")
-        self.link.setText(
-            'Get a key at <a href="https://platform.openai.com/api-keys">platform.openai.com</a> or '
-            '<a href="https://openrouter.ai/keys">openrouter.ai</a> (set the base URL accordingly)' if openai else
-            'Get a key at <a href="https://console.anthropic.com/settings/keys">console.anthropic.com</a>')
-
-    def on_test(self):
-        k = self._key()
-        if not k:
-            self.msg.setText("Enter a key first.")
-            return
-        self.msg.setText("Checking…")
-        QtWidgets.QApplication.processEvents()
-        ok, m = claude.verify_api_key(k, self.provider(), self._base_url())
-        self.msg.setText(("✔ " if ok else "✖ ") + m)
-
-    def on_save(self):
-        k = self._key()
-        if not k:
-            self.msg.setText("Enter a key first.")
-            return
-        openai = self.provider() == config_mod.PROVIDER_OPENAI
-        if openai and not self._base_url().startswith("http"):
-            self.msg.setText("Enter the base URL of the API, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.")
-            return
-        if not openai and not k.startswith("sk-ant-"):
-            if QtWidgets.QMessageBox.question(
-                    self, "FreeGAD", "This doesn't look like an Anthropic key (sk-ant-…). Save anyway?",
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                return
-        ok, m = claude.verify_api_key(k, self.provider(), self._base_url())
-        if not ok:
-            if QtWidgets.QMessageBox.question(
-                    self, "FreeGAD", m + "\n\nSave it anyway?",
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                return
-        try:
-            config_mod.save_api_key(k, self.provider(), base_url=self._base_url() if openai else None)
-        except Exception as ex:
-            QtWidgets.QMessageBox.critical(self, "FreeGAD", "Could not save the key:\n" + str(ex))
-            return
-        reload_config()
-        App.Console.PrintMessage("FreeGAD: %s API key saved to %s\n" % (self.provider(), config_mod.file_path()))
-        self.accept()
-
-    def on_remove(self):
-        if QtWidgets.QMessageBox.question(
-                self, "FreeGAD", "Remove the stored %s API key?" % self.provider(),
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-            return
-        config_mod.clear_api_key(self.provider())
-        reload_config()
-        self.accept()
-
-
 class SettingsDialog(QtWidgets.QDialog):
+    """Everything in one place: provider, its API key (tested against the API, stored encrypted), model,
+    base URL, price, effort, limits, usage data, MCP server. Keys are kept per provider, so switching the
+    provider later is just a setting."""
+
+    KEY_LINKS = {
+        config_mod.PROVIDER_ANTHROPIC: 'Get a key at <a href="https://console.anthropic.com/settings/keys">console.anthropic.com</a>',
+        config_mod.PROVIDER_OPENAI: 'Get a key at <a href="https://platform.openai.com/api-keys">platform.openai.com</a>, '
+                                    '<a href="https://openrouter.ai/keys">openrouter.ai</a> or the service behind the base URL',
+    }
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("FreeGAD - Settings")
+        self.setMinimumWidth(640)
         cfg = config_mod.Config.load()
         self.cfg = cfg
         self._models = {config_mod.PROVIDER_ANTHROPIC: cfg.anthropic_model, config_mod.PROVIDER_OPENAI: cfg.openai_model}
+        self._keys = {}            # provider -> key typed in this dialog ("" = keep the stored one)
         self._current = None
+        self._switching = False
         form = QtWidgets.QFormLayout(self)
 
         self.provider = QtWidgets.QComboBox()
-        self.provider.addItems(["Anthropic (Claude)", "OpenAI-compatible (OpenAI, OpenRouter, …)"])
+        self.provider.addItems(["Anthropic (Claude)", "OpenAI-compatible (OpenAI, OpenRouter, DeepSeek, local, …)"])
         self.provider.setCurrentIndex(1 if cfg.is_openai else 0)
         form.addRow("Provider", self.provider)
+
+        # API key of the provider shown above: tested with the Test button, saved encrypted with the dialog
+        key_row = QtWidgets.QHBoxLayout()
+        self.key = QtWidgets.QLineEdit()
+        self.key.setEchoMode(QtWidgets.QLineEdit.Password)
+        self.key.textEdited.connect(lambda _t: self.key_msg.setText(""))
+        key_row.addWidget(self.key, 1)
+        self.show_key = QtWidgets.QCheckBox("Show")
+        self.show_key.toggled.connect(lambda on: self.key.setEchoMode(
+            QtWidgets.QLineEdit.Normal if on else QtWidgets.QLineEdit.Password))
+        key_row.addWidget(self.show_key)
+        self.test_btn = QtWidgets.QPushButton("Test")
+        self.test_btn.setToolTip("Check the key (the one typed here, or the stored one) against the API - costs no tokens")
+        self.test_btn.clicked.connect(self.on_test)
+        key_row.addWidget(self.test_btn)
+        self.remove_btn = QtWidgets.QPushButton("Remove")
+        self.remove_btn.setToolTip("Delete the stored key of this provider from config.json")
+        self.remove_btn.clicked.connect(self.on_remove)
+        key_row.addWidget(self.remove_btn)
+        form.addRow("API key", key_row)
         self.key_status = QtWidgets.QLabel("")
         form.addRow("", self.key_status)
+        self.key_link = QtWidgets.QLabel("")
+        self.key_link.setOpenExternalLinks(True)
+        form.addRow("", self.key_link)
+        self.key_msg = QtWidgets.QLabel("")
+        self.key_msg.setWordWrap(True)
+        form.addRow("", self.key_msg)
 
         self.model = QtWidgets.QComboBox()
         self.model.setEditable(True)
@@ -255,12 +157,41 @@ class SettingsDialog(QtWidgets.QDialog):
         self.base_url.addItems(config_mod.KNOWN_BASE_URLS)
         self.base_url.setCurrentText(cfg.openai_base_url)
         form.addRow("Base URL", self.base_url)
+        # The URL only applies to OpenAI-compatible servers, so typing or picking one selects that provider.
+        self.base_url.lineEdit().textEdited.connect(lambda _t: self.provider.setCurrentIndex(1))
+        self.base_url.activated.connect(lambda _i: self.provider.setCurrentIndex(1))
 
+        # Price of the model in the Model box, USD per 1M tokens, for models the built-in table does not know
+        # (OpenAI-compatible only; OpenRouter reports the real cost itself and wins over this).
+        self._prices = dict(cfg.openai_prices)      # working copy: lower-case model id -> ModelPrice
+        self._priced_model = None                   # model id the price boxes currently show
+        self._price_dirty = False                   # the user typed in a price box since it was loaded
+        price_row = QtWidgets.QHBoxLayout()
+        self.price_in, self.price_out, self.price_cached = (QtWidgets.QLineEdit() for _ in range(3))
+        tip = ("List price of the model typed above, in US dollars per million tokens: input, output and cached input\n"
+               "(prompt-cache hits; leave empty to charge them as input). Used only to show the money spent under each\n"
+               "answer. Known OpenAI and Anthropic models need no entry; OpenRouter reports the real cost itself.")
+        for unit, box in (("in", self.price_in), ("out", self.price_out), ("cached", self.price_cached)):
+            box.setMaximumWidth(70)
+            box.setAlignment(QtCore.Qt.AlignRight)
+            box.setToolTip(tip)
+            box.textEdited.connect(self._mark_price_dirty)
+            price_row.addWidget(QtWidgets.QLabel(unit))
+            price_row.addWidget(box)
+        price_row.addStretch(1)
+        self.price_label = QtWidgets.QLabel("Price, $ per 1M tokens")
+        self.price_label.setToolTip(tip)
+        form.addRow(self.price_label, price_row)
+        self.model.editTextChanged.connect(lambda t: None if self._switching else self._show_price_for(t))
+
+        effort_row = QtWidgets.QHBoxLayout()
         self.effort = QtWidgets.QComboBox()
         self.effort.addItems(config_mod.EFFORTS)
         self.effort.setCurrentText(cfg.effort)
-        self.effort.setToolTip("Anthropic: effort low…max. OpenAI-compatible: sent as reasoning_effort low/medium/high.")
-        form.addRow("Effort", self.effort)
+        effort_row.addWidget(self.effort)
+        self.effort_hint = QtWidgets.QLabel("")
+        effort_row.addWidget(self.effort_hint, 1)
+        form.addRow("Effort", effort_row)
 
         self.max_tokens = QtWidgets.QSpinBox()
         self.max_tokens.setRange(1024, 128000)
@@ -300,10 +231,19 @@ class SettingsDialog(QtWidgets.QDialog):
         self.telemetry.setChecked(cfg.telemetry)
         form.addRow(self.telemetry)
 
-        form.addRow(QtWidgets.QLabel("Config file: " + config_mod.file_path() +
-                                     "\nAPI keys are set with FreeGAD > Set API key (one per provider)."))
+        self.mcp = QtWidgets.QCheckBox("Local MCP server for Claude Code (%s)" % mcp_mod.url(cfg))
+        self.mcp.setChecked(cfg.mcp)
+        self.mcp.setToolTip("Lets Claude Code (or any MCP client) on this PC use the FreeGAD tools on the active "
+                            "document. Loopback only, protected by a token from config.json; edits still ask for "
+                            "confirmation unless auto-approve is on. FreeGAD > Claude Code… shows the one-line "
+                            "registration command.")
+        form.addRow(self.mcp)
 
-        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        form.addRow(QtWidgets.QLabel("Config file: " + config_mod.file_path() +
+                                     "\nKeys are stored there encrypted for this Windows user (one per provider); "
+                                     "ANTHROPIC_API_KEY / OPENAI_API_KEY from the environment are used when nothing is stored."))
+
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
         bb.accepted.connect(self.on_ok)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
@@ -314,9 +254,66 @@ class SettingsDialog(QtWidgets.QDialog):
     def _prov(self):
         return config_mod.PROVIDER_OPENAI if self.provider.currentIndex() == 1 else config_mod.PROVIDER_ANTHROPIC
 
+    def _base_url(self):
+        return config_mod.normalize_base_url(self.base_url.currentText())
+
+    def _mark_price_dirty(self, _t=None):
+        self._price_dirty = True
+
+    @staticmethod
+    def _parse_price(t):
+        t = (t or "").strip().replace(",", ".").lstrip("$")
+        try:
+            v = float(t)
+        except ValueError:
+            return 0.0
+        return v if v > 0 else 0.0
+
+    @staticmethod
+    def _format_price(v):
+        return ("%.4f" % v).rstrip("0").rstrip(".") if v > 0 else ""
+
+    def _commit_price(self):
+        """Store what the price boxes show (if the user edited them) under the model they were shown for."""
+        if not self._price_dirty or not (self._priced_model or "").strip():
+            return
+        self._price_dirty = False
+        key = self._priced_model.strip().lower()
+        p = config_mod.ModelPrice(self._parse_price(self.price_in.text()), self._parse_price(self.price_out.text()),
+                                  self._parse_price(self.price_cached.text()))
+        if p.inp > 0 or p.out > 0:
+            self._prices[key] = p
+        else:
+            self._prices.pop(key, None)
+
+    def _show_price_for(self, model):
+        """Commit the previous model's price, then load the boxes for the given model id (None = clear)."""
+        self._commit_price()
+        self._priced_model = model
+        p = None
+        mid = (model or "").strip().lower()
+        if mid:
+            p = self._prices.get(mid)
+            if p is None and "/" in mid:     # "vendor/model" entered after the price was saved without the vendor
+                p = self._prices.get(mid.split("/", 1)[1])
+        self.price_in.setText(self._format_price(p.inp if p else 0))
+        self.price_out.setText(self._format_price(p.out if p else 0))
+        self.price_cached.setText(self._format_price(p.cached if p else 0))
+        self._price_dirty = False
+
     def on_provider(self):
+        if self._switching:
+            return
+        self._switching = True
+        try:
+            self._on_provider()
+        finally:
+            self._switching = False
+
+    def _on_provider(self):
         if self._current:
             self._models[self._current] = self.model.currentText().strip()
+            self._keys[self._current] = self.key.text().strip()
         p = self._prov()
         self._current = p
         openai = p == config_mod.PROVIDER_OPENAI
@@ -324,22 +321,110 @@ class SettingsDialog(QtWidgets.QDialog):
         self.model.addItems(config_mod.KNOWN_OPENAI_MODELS if openai else config_mod.KNOWN_MODELS)
         self.model.setCurrentText(self._models.get(p) or
                                   (config_mod.DEFAULT_OPENAI_MODEL if openai else config_mod.DEFAULT_MODEL))
-        self.base_url.setEnabled(openai)
+        # prices are kept per OpenAI-compatible model id; under Anthropic the row is greyed out and empty
+        self.price_label.setEnabled(openai)
+        for box in (self.price_in, self.price_out, self.price_cached):
+            box.setEnabled(openai)
+        self._show_price_for(self.model.currentText() if openai else None)
+        # the base URL stays editable under Anthropic: editing it switches the provider (see __init__)
         self.fallbacks.setEnabled(not openai)
+        self.effort_hint.setText("sent as reasoning_effort (low / medium / high)" if openai else "low = fast … max = deepest")
+        self.key.setText(self._keys.get(p, ""))
+        self.key.setPlaceholderText("sk-… (paste the key of the service behind the base URL)" if openai else "sk-ant-…")
+        self.key_link.setText(self.KEY_LINKS[p])
+        self.key_msg.setText("")
+        self._refresh_key_status()
+
+    def _refresh_key_status(self):
+        p = self._prov()
         key, src = self.cfg.key_for(p)
-        self.key_status.setText("No key for this provider yet - use FreeGAD > Set API key." if not key else
-                                ("Key: from %s" % ("OPENAI_API_KEY" if openai else "ANTHROPIC_API_KEY")) if src == "env"
-                                else "Key: saved (encrypted).")
+        env = "OPENAI_API_KEY" if p == config_mod.PROVIDER_OPENAI else "ANTHROPIC_API_KEY"
+        if key and src == "config":
+            txt, color = "Key: saved (encrypted). Paste a new one above to replace it.", "#8cc88c"
+        elif key and src == "env":
+            txt, color = "Key: from %s in the environment. A key saved here takes priority." % env, "#dcc878"
+        else:
+            txt, color = "No key for this provider yet - paste it above and Save.", "#e0a060"
+        self.key_status.setText(txt)
+        self.key_status.setStyleSheet("color: %s;" % color)
+        self.remove_btn.setEnabled(bool(key) and src == "config")
+
+    def _effective_key(self, p):
+        """The key the dialog would use for a provider: typed here, else the stored / environment one."""
+        typed = (self.key.text() if p == self._current else self._keys.get(p, "")).strip()
+        return typed or (self.cfg.key_for(p)[0] or "")
+
+    def on_test(self):
+        p = self._prov()
+        k = self._effective_key(p)
+        if not k:
+            self.key_msg.setText("Enter a key first.")
+            return
+        openai = p == config_mod.PROVIDER_OPENAI
+        if openai and not self._base_url().startswith("http"):
+            self.key_msg.setText("Enter the base URL of the API first, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.")
+            return
+        self.key_msg.setText("Checking the key with %s…" % (self._base_url() if openai else "api.anthropic.com"))
+        QtWidgets.QApplication.processEvents()
+        ok, m = claude.verify_api_key(k, p, self._base_url() if openai else None)
+        self.key_msg.setText(("✔ " if ok else "✖ ") + m)
+
+    def on_remove(self):
+        p = self._prov()
+        if QtWidgets.QMessageBox.question(
+                self, "FreeGAD", "Delete the stored %s API key from %s?" % (p, config_mod.file_path()),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+            return
+        config_mod.clear_api_key(p)
+        self.cfg = config_mod.Config.load()
+        self._keys[p] = ""
+        self.key.clear()
+        self.key_msg.setText("Stored key removed.")
+        self._refresh_key_status()
+        reload_config()
 
     def on_ok(self):
         p = self._prov()
         openai = p == config_mod.PROVIDER_OPENAI
+        if openai:
+            self._commit_price()
         self._models[p] = self.model.currentText().strip()
-        base = self.base_url.currentText().strip().rstrip("/")
+        self._keys[p] = self.key.text().strip()
+        base = self._base_url()
         if openai and not base.startswith("http"):
             QtWidgets.QMessageBox.warning(self, "FreeGAD",
                                           "Enter the base URL of the API, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.")
             return
+        # A custom base URL plus a key that is not Anthropic's: the user means the OpenAI-compatible server.
+        typed = {prov: k for prov, k in self._keys.items() if k}
+        if (not openai and config_mod.is_custom_base_url(base) and typed.get(p)
+                and not config_mod.looks_like_anthropic_key(typed[p])):
+            typed[config_mod.PROVIDER_OPENAI] = typed.pop(p)
+            p, openai = config_mod.PROVIDER_OPENAI, True
+            self._models[p] = self._models.get(p) or config_mod.DEFAULT_OPENAI_MODEL
+            QtWidgets.QMessageBox.information(self, "FreeGAD", "Switched the provider to OpenAI-compatible: a base URL "
+                                              "is set and the key is not an Anthropic key.")
+        for prov, k in typed.items():
+            if prov == config_mod.PROVIDER_ANTHROPIC and not config_mod.looks_like_anthropic_key(k):
+                if QtWidgets.QMessageBox.question(
+                        self, "FreeGAD", "The Anthropic key doesn't look like one (sk-ant-…). Save it anyway?",
+                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                    return
+            if prov == p:        # the key that will be used right away: check it before saving
+                self.key_msg.setText("Checking the key…")
+                QtWidgets.QApplication.processEvents()
+                ok, m = claude.verify_api_key(k, prov, base if openai else None)
+                self.key_msg.setText(("✔ " if ok else "✖ ") + m)
+                if not ok and QtWidgets.QMessageBox.question(
+                        self, "FreeGAD", m + "\n\nSave it anyway?",
+                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                    return
+            try:
+                config_mod.save_api_key(k, prov, base_url=base if prov == config_mod.PROVIDER_OPENAI else None,
+                                        keep_provider=True)
+            except Exception as ex:
+                QtWidgets.QMessageBox.critical(self, "FreeGAD", "Could not save the key:\n" + str(ex))
+                return
         config_mod.save_settings(provider=p,
                                  model=self._models[config_mod.PROVIDER_ANTHROPIC] or config_mod.DEFAULT_MODEL,
                                  openai_model=self._models[config_mod.PROVIDER_OPENAI] or config_mod.DEFAULT_OPENAI_MODEL,
@@ -350,16 +435,91 @@ class SettingsDialog(QtWidgets.QDialog):
                                  auto_approve=self.auto.isChecked(),
                                  telemetry=self.telemetry.isChecked(),
                                  script_timeout=self.script_timeout.value(),
-                                 memory_guard=self.memory_guard.isChecked())
+                                 memory_guard=self.memory_guard.isChecked(),
+                                 openai_prices=self._prices,
+                                 mcp=self.mcp.isChecked())
         try:
             from . import dm as _dm
             _dm.event("settings", {"provider": p, "telemetry": bool(self.telemetry.isChecked()),
-                                   "auto_approve": bool(self.auto.isChecked())})
+                                   "auto_approve": bool(self.auto.isChecked()), "mcp": bool(self.mcp.isChecked()),
+                                   "key_entered": bool(typed)})
         except Exception:
             pass
-        reload_config()
+        cfg = reload_config()
         if _dock:
             _dock.sync_from_config()
+            _dock.show_welcome()
+        apply_mcp(cfg)
+        if cfg.mcp and not mcp_mod.running():
+            QtWidgets.QMessageBox.warning(self, "FreeGAD", "The MCP server did not start: %s" % mcp_mod.last_error())
+        if not cfg.has_api_key:
+            QtWidgets.QMessageBox.information(self, "FreeGAD", "Settings saved, but there is no %s API key yet - FreeGAD "
+                                              "cannot answer until you enter one here." % cfg.provider_label)
+        self.accept()
+
+
+def apply_mcp(cfg):
+    """Start / stop the local MCP server to match the settings (GUI thread; the server hops back here per call)."""
+    try:
+        if mcp_mod._main_call is None:
+            mcp_mod.init(MainBridge().call)
+        mcp_mod.apply(cfg)
+    except Exception as ex:
+        App.Console.PrintWarning("FreeGAD: MCP server: %s\n" % ex)
+
+
+class McpDialog(QtWidgets.QDialog):
+    """Status of the local MCP server and the one-line command that registers it in Claude Code."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("FreeGAD - Claude Code")
+        self.setMinimumWidth(640)
+        cfg = config_mod.Config.load()
+        cmd = mcp_mod.register_command(cfg)
+        lay = QtWidgets.QVBoxLayout(self)
+        status = QtWidgets.QLabel("MCP server: <b>%s</b>" % html_escape(mcp_mod.status_text(cfg)))
+        status.setWordWrap(True)
+        lay.addWidget(status)
+        lay.addWidget(QtWidgets.QLabel("Register once in a terminal (the token is the only secret):"))
+        self.cmd = QtWidgets.QLineEdit(cmd)
+        self.cmd.setReadOnly(True)
+        self.cmd.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+        lay.addWidget(self.cmd)
+        note = QtWidgets.QLabel(
+            "Then in Claude Code, /mcp shows 'freegad' connected; its tools work on the active document "
+            "(edits still ask for confirmation here unless auto-approve is on). Remove with: "
+            "claude mcp remove freegad. The server listens on 127.0.0.1 only; mcpPort in config.json changes the port.")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        btns = QtWidgets.QHBoxLayout()
+        copy = QtWidgets.QPushButton("Copy command")
+        copy.clicked.connect(self.on_copy)
+        settings = QtWidgets.QPushButton("Settings…")
+        settings.clicked.connect(self.on_settings)
+        close = QtWidgets.QPushButton("Close")
+        close.clicked.connect(self.accept)
+        for b in (copy, settings, close):
+            btns.addWidget(b)
+        lay.addLayout(btns)
+        self.copied = QtWidgets.QLabel("")
+        lay.addWidget(self.copied)
+        self.on_copy()
+        try:
+            from . import dm as _dm
+            _dm.event("mcp_info", {"running": mcp_mod.running()})
+        except Exception:
+            pass
+
+    def on_copy(self):
+        try:
+            QtWidgets.QApplication.clipboard().setText(self.cmd.text())
+            self.copied.setText("Copied to the clipboard.")
+        except Exception:
+            self.copied.setText("")
+
+    def on_settings(self):
+        run_dialog(SettingsDialog(self))
         self.accept()
 
 
@@ -471,9 +631,23 @@ def confirm_dialog(title, text):
     return run_dialog(dlg) == QtWidgets.QDialog.Accepted
 
 
-# ------------------------------------------------------------------ image attachments
+# ------------------------------------------------------------------ attachments (images, PDFs)
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
+PDF_EXTS = (".pdf",)
+MAX_PDF_BYTES = 30 * 1024 * 1024   # Anthropic request limit is 32 MB (and 100 pages per PDF)
+FILE_FILTER = "Images and PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf);;PDF (*.pdf);;All files (*)"
+
+
+def is_attachable(path):
+    return bool(path) and path.lower().endswith(IMAGE_EXTS + PDF_EXTS)
+
+
+def local_paths(mime):
+    """Local file paths carried by a QMimeData with URLs."""
+    if not mime.hasUrls():
+        return []
+    return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
 MAX_IMAGE_DIM = 1568        # Anthropic's optimal long side; larger is downscaled server-side anyway
 MAX_PNG_B64 = 1_500_000     # ~1.1 MB binary; beyond this re-encode as JPEG
 
@@ -502,9 +676,11 @@ def encode_image(img):
 
 
 class ChatInput(QtWidgets.QPlainTextEdit):
-    """Text input that also takes images: pasted from the clipboard (screenshots, copied images)
-    or pasted/dropped image files. Emits image_pasted(QImage) instead of inserting them as text."""
+    """Text input that also takes attachments: images pasted from the clipboard (screenshots,
+    copied images) and image / PDF files pasted or dropped. Emits image_pasted(QImage) or
+    file_dropped(path) instead of inserting them as text."""
     image_pasted = QtCore.Signal(object)
+    file_dropped = QtCore.Signal(str)
 
     def canInsertFromMimeData(self, source):
         return source.hasImage() or source.hasUrls() or super().canInsertFromMimeData(source)
@@ -517,17 +693,11 @@ class ChatInput(QtWidgets.QPlainTextEdit):
             if isinstance(img, QtGui.QImage) and not img.isNull():
                 self.image_pasted.emit(img)
                 return
-        if source.hasUrls():
-            handled = False
-            for url in source.urls():
-                path = url.toLocalFile()
-                if path and path.lower().endswith(IMAGE_EXTS):
-                    img = QtGui.QImage(path)
-                    if not img.isNull():
-                        self.image_pasted.emit(img)
-                        handled = True
-            if handled:
-                return
+        paths = [p for p in local_paths(source) if is_attachable(p)]
+        if paths:
+            for p in paths:
+                self.file_dropped.emit(p)
+            return
         super().insertFromMimeData(source)
 
 
@@ -536,16 +706,16 @@ class ChatInput(QtWidgets.QPlainTextEdit):
 class Worker(QtCore.QThread):
     text = QtCore.Signal(str)
     status = QtCore.Signal(str)
-    failed = QtCore.Signal(str)
+    failed = QtCore.Signal(str, str)        # what the chat shows, what goes to the Report view
     finished_turn = QtCore.Signal()
 
-    def __init__(self, agent, doc, prompt, bridge, images=None):
+    def __init__(self, agent, doc, prompt, bridge, attachments=None):
         super().__init__()
         self.agent = agent
         self.doc = doc
         self.prompt = prompt
         self.bridge = bridge
-        self.images = images or []
+        self.attachments = attachments or []
 
     def run(self):
         try:
@@ -554,9 +724,9 @@ class Worker(QtCore.QThread):
                            status=self.status.emit,
                            main_call=self.bridge.call,
                            confirm=lambda t, x: self.bridge.call(lambda: confirm_dialog(t, x)),
-                           images=self.images)
+                           attachments=self.attachments)
         except Exception as ex:
-            self.failed.emit(str(ex) + "\n" + traceback.format_exc(limit=3))
+            self.failed.emit(errors_mod.describe(self.agent.cfg, ex), str(ex) + "\n" + traceback.format_exc(limit=3))
         finally:
             self.finished_turn.emit()
 
@@ -577,6 +747,7 @@ class ChatDock(QtWidgets.QDockWidget):
 
         w = QtWidgets.QWidget()
         self.setWidget(w)
+        self.setAcceptDrops(True)      # image / PDF files can be dropped anywhere on the panel
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(4, 4, 4, 4)
 
@@ -587,8 +758,7 @@ class ChatDock(QtWidgets.QDockWidget):
         self.auto_cb.setToolTip("Skip confirmation dialogs for write tools (run_python etc.)")
         self.auto_cb.toggled.connect(self.on_auto_toggled)
         bar.addWidget(self.auto_cb)
-        for label, fn, tip in (("Key", self.on_key, "Set / change the Anthropic API key"),
-                               ("Settings", self.on_settings, "Provider, model, effort, tokens"),
+        for label, fn, tip in (("Settings", self.on_settings, "Provider, API key, model, effort, tokens, MCP server"),
                                ("Memory", self.on_memory, "View / edit what FreeGAD remembers"),
                                ("Reset", self.on_reset, "Start a new conversation for this document")):
             b = QtWidgets.QToolButton()
@@ -602,7 +772,7 @@ class ChatDock(QtWidgets.QDockWidget):
         self.view.setOpenExternalLinks(True)
         lay.addWidget(self.view, 1)
 
-        self.pending_images = []   # list of (media_type, base64, thumbnail button)
+        self.pending = []          # attachments waiting to be sent: dicts with kind, media_type, data, name, btn
         self.attach_row = QtWidgets.QWidget()
         self.attach_lay = QtWidgets.QHBoxLayout(self.attach_row)
         self.attach_lay.setContentsMargins(0, 0, 0, 0)
@@ -612,15 +782,20 @@ class ChatDock(QtWidgets.QDockWidget):
 
         self.input = ChatInput()
         self.input.setPlaceholderText("Ask about the model or tell FreeGAD what to change…  "
-                                      "(Ctrl+Enter to send · paste or drop images)")
+                                      "(Ctrl+Enter to send · paste or drop images and PDFs)")
         self.input.setMaximumHeight(90)
         self.input.installEventFilter(self)
         self.input.image_pasted.connect(self.add_image)
+        self.input.file_dropped.connect(self.add_file)
         lay.addWidget(self.input)
 
         bottom = QtWidgets.QHBoxLayout()
         self.status = QtWidgets.QLabel("")
         bottom.addWidget(self.status, 1)
+        self.attach_btn = QtWidgets.QPushButton("Attach…")
+        self.attach_btn.setToolTip("Attach image or PDF files to the next message (or drop them on the panel)")
+        self.attach_btn.clicked.connect(self.on_attach)
+        bottom.addWidget(self.attach_btn)
         self.send_btn = QtWidgets.QPushButton("Send")
         self.send_btn.clicked.connect(self.on_send)
         bottom.addWidget(self.send_btn)
@@ -645,10 +820,12 @@ class ChatDock(QtWidgets.QDockWidget):
     def show_welcome(self):
         cfg = get_agent().cfg
         if not cfg.has_api_key:
-            self.append_system("No %s API key set. Click **Key** to enter one." % cfg.provider_label)
+            self.append_system("No %s API key set. Open **Settings** (FreeGAD → Settings…), paste the key and Save."
+                               % cfg.provider_label)
         else:
-            self.append_system(f"FreeGAD {VERSION} · {cfg.provider_label} · {cfg.model} · effort {cfg.effort}. "
-                               "Ask about the active document or tell me what to change.")
+            self.append_system(f"FreeGAD {VERSION} · {cfg.provider_label} · {cfg.model} · effort {cfg.effort}"
+                               + (" · MCP server on" if cfg.mcp else "")
+                               + ". Ask about the active document or tell me what to change.")
             if cfg.telemetry and not self._telemetry_noticed:
                 self._telemetry_noticed = True
                 self.append_system("Anonymous usage statistics (token counts, timings, hangs - never prompts, "
@@ -723,7 +900,34 @@ class ChatDock(QtWidgets.QDockWidget):
                 return True
         return super().eventFilter(obj, ev)
 
-    # -- image attachments
+    # -- drag & drop onto the whole panel (the input handles its own drops via ChatInput)
+    def dragEnterEvent(self, ev):
+        if any(is_attachable(p) for p in local_paths(ev.mimeData())):
+            ev.acceptProposedAction()
+        else:
+            ev.ignore()
+
+    def dragMoveEvent(self, ev):
+        self.dragEnterEvent(ev)
+
+    def dropEvent(self, ev):
+        paths = [p for p in local_paths(ev.mimeData()) if is_attachable(p)]
+        if not paths:
+            ev.ignore()
+            return
+        ev.acceptProposedAction()
+        for p in paths:
+            self.add_file(p)
+        self.input.setFocus()
+
+    # -- attachments
+    def _add_pending(self, kind, media_type, data, name, btn):
+        entry = {"kind": kind, "media_type": media_type, "data": data, "name": name, "btn": btn}
+        btn.clicked.connect(lambda: self.remove_attachment(entry))
+        self.pending.append(entry)
+        self.attach_lay.insertWidget(self.attach_lay.count() - 1, btn)
+        self.attach_row.show()
+
     def add_image(self, img):
         enc = encode_image(img)
         if enc is None:
@@ -734,31 +938,67 @@ class ChatDock(QtWidgets.QDockWidget):
             img.scaled(44, 44, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))))
         btn.setIconSize(QtCore.QSize(44, 44))
         btn.setToolTip("%d×%d image - click to remove" % (img.width(), img.height()))
-        entry = (enc[0], enc[1], btn)
-        btn.clicked.connect(lambda: self.remove_image(entry))
-        self.pending_images.append(entry)
-        self.attach_lay.insertWidget(self.attach_lay.count() - 1, btn)
-        self.attach_row.show()
+        self._add_pending("image", enc[0], enc[1], None, btn)
 
-    def remove_image(self, entry):
-        if entry in self.pending_images:
-            self.pending_images.remove(entry)
-        entry[2].deleteLater()
-        if not self.pending_images:
+    def add_pdf(self, path):
+        name = os.path.basename(path)
+        try:
+            size = os.path.getsize(path)
+            if size > MAX_PDF_BYTES:
+                self.append_system("%s is %.1f MB; PDFs over %d MB cannot be sent." %
+                                   (name, size / 1048576.0, MAX_PDF_BYTES // 1048576))
+                return
+            with open(path, "rb") as f:
+                raw = f.read()
+        except Exception as ex:
+            self.append_system("Could not read %s: %s" % (name, ex))
+            return
+        if not raw.startswith(b"%PDF"):
+            self.append_system("%s does not look like a PDF file." % name)
+            return
+        btn = QtWidgets.QToolButton()
+        btn.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_FileIcon))
+        btn.setIconSize(QtCore.QSize(28, 28))
+        btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
+        btn.setText(name if len(name) <= 18 else name[:15] + "…")
+        btn.setToolTip("%s (%.1f MB) - click to remove" % (name, size / 1048576.0))
+        self._add_pending("pdf", "application/pdf", base64.b64encode(raw).decode("ascii"), name, btn)
+
+    def add_file(self, path):
+        """Attach a local image or PDF file (from a drop, a paste or the Attach… button)."""
+        low = path.lower()
+        if low.endswith(PDF_EXTS):
+            self.add_pdf(path)
+        elif low.endswith(IMAGE_EXTS):
+            img = QtGui.QImage(path)
+            if img.isNull():
+                self.append_system("Could not read image %s." % path)
+            else:
+                self.add_image(img)
+        else:
+            self.append_system("Only images and PDF files can be attached (%s)." % path)
+
+    def on_attach(self):
+        paths, _f = QtWidgets.QFileDialog.getOpenFileNames(self, "Attach files", "", FILE_FILTER)
+        for p in paths or []:
+            self.add_file(p)
+        self.input.setFocus()
+
+    def remove_attachment(self, entry):
+        if entry in self.pending:
+            self.pending.remove(entry)
+        entry["btn"].deleteLater()
+        if not self.pending:
             self.attach_row.hide()
 
-    def clear_images(self):
-        for e in list(self.pending_images):
-            self.remove_image(e)
+    def clear_attachments(self):
+        for e in list(self.pending):
+            self.remove_attachment(e)
 
     # -- actions
     def on_auto_toggled(self, on):
         config_mod.save_settings(auto_approve=on)
         reload_config()
-
-    def on_key(self):
-        run_dialog(ApiKeyDialog(self))
-        self.show_welcome()
 
     def on_settings(self):
         run_dialog(SettingsDialog(self))
@@ -779,20 +1019,35 @@ class ChatDock(QtWidgets.QDockWidget):
         if self.worker is not None and self.worker.isRunning():
             return
         text = self.input.toPlainText().strip()
-        images = [(mt, data) for mt, data, _btn in self.pending_images]
-        if not text and not images:
+        attachments = [(e["media_type"], e["data"], e["name"]) for e in self.pending]
+        if not text and not attachments:
+            return
+        if mcp_mod.call_in_flight():
+            self.append_system("Claude Code is running a tool through the MCP server - send the question again when it finishes.")
             return
         cfg = reload_config()
         if not cfg.has_api_key:
-            self.append_system("No API key. Click **Key** to set one.")
-            return
+            self.append_system("No %s API key set - opening Settings…" % cfg.provider_label)
+            run_dialog(SettingsDialog(self))
+            cfg = reload_config()
+            if not cfg.has_api_key:
+                self.append_system("Still no API key - the question was not sent. Open **Settings** (FreeGAD → "
+                                   "Settings…), paste the key of the provider you use and Save.")
+                return
         self.input.clear()
-        self.clear_images()
+        self.clear_attachments()
         self.refresh_doc_label()
         self.load_history()            # switch transcript if the active document changed
         shown = text
-        if images:
-            marker = "[%d image%s attached]" % (len(images), "" if len(images) == 1 else "s")
+        if attachments:
+            n_img = sum(1 for mt, _d, _n in attachments if mt != "application/pdf")
+            pdfs = [n or "document.pdf" for mt, _d, n in attachments if mt == "application/pdf"]
+            bits = []
+            if n_img:
+                bits.append("%d image%s" % (n_img, "" if n_img == 1 else "s"))
+            if pdfs:
+                bits.append("PDF: " + ", ".join(pdfs))
+            marker = "[attached: " + "; ".join(bits) + "]"
             shown = (text + "\n" + marker) if text else marker
         self.transcript.append(("user", shown))
         if self.history is not None:
@@ -801,8 +1056,9 @@ class ChatDock(QtWidgets.QDockWidget):
         self.render()
         self.send_btn.setEnabled(False)
         self.status.setText("Thinking…")
+        mcp_mod.chat_busy = True       # an external tool call must not interleave with this turn
 
-        self.worker = Worker(get_agent(), App.ActiveDocument, text, self.bridge, images)
+        self.worker = Worker(get_agent(), App.ActiveDocument, text, self.bridge, attachments)
         self.worker.text.connect(self.on_text)
         self.worker.status.connect(self.status.setText)
         self.worker.failed.connect(self.on_failed)
@@ -815,11 +1071,12 @@ class ChatDock(QtWidgets.QDockWidget):
         self.current += t
         self.render()
 
-    def on_failed(self, msg):
-        App.Console.PrintError("FreeGAD: " + msg + "\n")
-        self.current = (self.current or "") + "\n\n**Error:** " + msg.split("\n")[0]
+    def on_failed(self, shown, log):
+        App.Console.PrintError("FreeGAD: " + log + "\n")
+        self.current = (self.current or "") + "\n\n**Error:** " + shown
 
     def on_done(self):
+        mcp_mod.chat_busy = False
         if self.current is not None:
             self.transcript.append(("assistant", self.current))
             if self.history is not None:

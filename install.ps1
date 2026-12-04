@@ -162,7 +162,7 @@ function Set-StoredKey {
             [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($secure))
     }
     $Key = $Key.Trim()
-    if (-not $Key) { Write-Info 'No key entered; skipped. Use FreeGAD > Set API key inside FreeCAD later.'; return }
+    if (-not $Key) { Write-Info 'No key entered; skipped. Use FreeGAD > Settings inside FreeCAD later.'; return }
     if (-not (Test-ApiKey $Key $script:Provider $script:BaseUrl)) {
         $ans = Read-Host '   Save it anyway? [y/N]'
         if ($ans -notmatch '^[Yy]') { return }

@@ -45,7 +45,7 @@ Type: filesandordirs; Name: "{app}\freegad\__pycache__"
 Type: filesandordirs; Name: "{app}"
 
 [Messages]
-FinishedLabel=FreeGAD has been installed.%n%nStart FreeCAD and open the FreeGAD menu (or switch to the FreeGAD workbench). You can change the API key any time via FreeGAD > Set API key.
+FinishedLabel=FreeGAD has been installed.%n%nStart FreeCAD and open the FreeGAD menu (or switch to the FreeGAD workbench). You can change the API key any time via FreeGAD > Settings.
 
 [Code]
 var
@@ -69,7 +69,7 @@ begin
   ProviderPage.Values[0] := True;
 
   KeyPage := CreateInputQueryPage(ProviderPage.ID,
-    'API key', 'Optional - you can also set it later inside FreeCAD (FreeGAD > Set API key)',
+    'API key', 'Optional - you can also set it later inside FreeCAD (FreeGAD > Settings)',
     'Paste your API key. Leave empty to skip. It is stored encrypted for your Windows account in ' +
     '%APPDATA%\FreeGAD\config.json. The base URL is used only for OpenAI-compatible providers ' +
     '(OpenAI: https://api.openai.com/v1, OpenRouter: https://openrouter.ai/api/v1).');
