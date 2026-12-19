@@ -249,3 +249,9 @@ AGPL-3.0-or-later. Copyright (C) 2026 Dmitriy Dobrovolskiy. See `LICENSE`; every
 ## Shared development
 
 Consult the [GAD runtime and synchronization workflow](../GAD/README.md) when changing providers, telemetry or another reusable controller.
+
+## Checking the model in Settings
+
+Use **Test** to check the selected provider and model against its catalog. This sends no chat prompt and cannot confirm generation credits. A private endpoint may hide its catalog or use a model alias. Verify the destination before sending a saved key.
+
+The client can retry a short rate limit or service overload once. It does not replay a partially received stream. With usage reporting enabled, diagnostics include the endpoint category, retry count, failure stage and failed request duration. These fields exclude keys, endpoint URLs and message text.

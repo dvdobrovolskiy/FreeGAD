@@ -21,7 +21,7 @@ from . import errors as errors_mod
 from . import history as history_mod
 from . import mcp as mcp_mod
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 
 _dock = None
 _agent = None
@@ -131,7 +131,7 @@ class SettingsDialog(QtWidgets.QDialog):
             QtWidgets.QLineEdit.Normal if on else QtWidgets.QLineEdit.Password))
         key_row.addWidget(self.show_key)
         self.test_btn = QtWidgets.QPushButton("Test")
-        self.test_btn.setToolTip("Check the key (the one typed here, or the stored one) against the API - costs no tokens")
+        self.test_btn.setToolTip("Check provider, API root and advertised model support without generating a response")
         self.test_btn.clicked.connect(self.on_test)
         key_row.addWidget(self.test_btn)
         self.remove_btn = QtWidgets.QPushButton("Remove")
@@ -349,6 +349,15 @@ class SettingsDialog(QtWidgets.QDialog):
         self.key_status.setStyleSheet("color: %s;" % color)
         self.remove_btn.setEnabled(bool(key) and src == "config")
 
+    def _selected_model(self, provider):
+        return self.model.currentText().strip() or (config_mod.DEFAULT_OPENAI_MODEL if provider == config_mod.PROVIDER_OPENAI else config_mod.DEFAULT_MODEL)
+
+    def _confirm_destination(self, provider):
+        if provider != config_mod.PROVIDER_OPENAI or self._base_url() == self.cfg.openai_base_url:
+            return True
+        message = "Send the stored API key to the changed endpoint?\n" + self._base_url()
+        return QtWidgets.QMessageBox.question(self, "FreeGAD", message, QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) == QtWidgets.QMessageBox.Yes
+
     def _effective_key(self, p):
         """The key the dialog would use for a provider: typed here, else the stored / environment one."""
         typed = (self.key.text() if p == self._current else self._keys.get(p, "")).strip()
@@ -364,9 +373,10 @@ class SettingsDialog(QtWidgets.QDialog):
         if openai and not self._base_url().startswith("http"):
             self.key_msg.setText("Enter the base URL of the API first, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.")
             return
-        self.key_msg.setText("Checking the key with %s…" % (self._base_url() if openai else "api.anthropic.com"))
+        if not self.key.text().strip() and not self._confirm_destination(p): return
+        self.key_msg.setText("Checking provider and model…")
         QtWidgets.QApplication.processEvents()
-        ok, m = claude.verify_api_key(k, p, self._base_url() if openai else None)
+        ok, m = claude.verify_api_key(k, p, self._base_url() if openai else None, model=self._selected_model(p))
         self.key_msg.setText(("✔ " if ok else "✖ ") + m)
 
     def on_remove(self):
@@ -395,28 +405,29 @@ class SettingsDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "FreeGAD",
                                           "Enter the base URL of the API, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.")
             return
-        # A custom base URL plus a key that is not Anthropic's: the user means the OpenAI-compatible server.
         typed = {prov: k for prov, k in self._keys.items() if k}
-        if (not openai and config_mod.is_custom_base_url(base) and typed.get(p)
-                and not config_mod.looks_like_anthropic_key(typed[p])):
-            typed[config_mod.PROVIDER_OPENAI] = typed.pop(p)
-            p, openai = config_mod.PROVIDER_OPENAI, True
-            self._models[p] = self._models.get(p) or config_mod.DEFAULT_OPENAI_MODEL
-            QtWidgets.QMessageBox.information(self, "FreeGAD", "Switched the provider to OpenAI-compatible: a base URL "
-                                              "is set and the key is not an Anthropic key.")
+        model = self._selected_model(p)
+        self._models[p] = model
+        if openai:
+            problem = claude.provider_checks.endpoint_problem(base)
+            if problem:
+                QtWidgets.QMessageBox.warning(self, "FreeGAD", problem)
+                return
+        changed = (p in typed or p != self.cfg.provider or model != self.cfg.model or
+                   (openai and base != self.cfg.openai_base_url))
+        active = self._effective_key(p)
+        if active and changed:
+            if p not in typed and not self._confirm_destination(p):
+                return
+            ok, message = claude.verify_api_key(active, p, base if openai else None, model=model)
+            if not ok:
+                message += "\n\nSave these unverified settings anyway?"
+                if not (QtWidgets.QMessageBox.question(self, "FreeGAD", message, QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) == QtWidgets.QMessageBox.Yes):
+                    return
         for prov, k in typed.items():
             if prov == config_mod.PROVIDER_ANTHROPIC and not config_mod.looks_like_anthropic_key(k):
                 if QtWidgets.QMessageBox.question(
                         self, "FreeGAD", "The Anthropic key doesn't look like one (sk-ant-…). Save it anyway?",
-                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                    return
-            if prov == p:        # the key that will be used right away: check it before saving
-                self.key_msg.setText("Checking the key…")
-                QtWidgets.QApplication.processEvents()
-                ok, m = claude.verify_api_key(k, prov, base if openai else None)
-                self.key_msg.setText(("✔ " if ok else "✖ ") + m)
-                if not ok and QtWidgets.QMessageBox.question(
-                        self, "FreeGAD", m + "\n\nSave it anyway?",
                         QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
                     return
             try:

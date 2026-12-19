@@ -418,5 +418,6 @@ class TurnMetrics:
             "total_ms": round(total_ms), "cpu_ms": round(cpu_ms),
             "max_gui_block_ms": max_block, "hang": max_block >= 2000,
             "stop_reason": self.stop_reason, "fallback": self.fallback,
+            **getattr(self, "diagnostics", {}),
             "error": self.error,
         }

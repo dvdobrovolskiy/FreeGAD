@@ -9,7 +9,7 @@ ask() runs on a worker thread (network I/O). Everything that touches FreeCAD goe
 import copy
 import time
 
-from . import client as claude
+from . import client as claude, provider_checks
 from . import context, history, memory, telemetry, tools
 
 PERSONA = (
@@ -191,6 +191,7 @@ class Agent:
             n_objs = None
         m = telemetry.TurnMetrics(self.cfg.model, self.cfg.effort, n_objs, len(user_text))
         m.provider = self.cfg.provider
+        provider_checks.begin(self.cfg, m)
         try:
             self._run(s, env, m, output, status, main_call)
         except Exception as ex:
@@ -198,6 +199,7 @@ class Agent:
             m.error = "HTTP" + str(ex.status) if isinstance(ex, claude.ApiError) else type(ex).__name__
             raise
         finally:
+            m.error = provider_checks.outcome(m, m.error)
             telemetry.clear_inflight()
             telemetry.send("turn", m.payload())
             user_price = self.cfg.price_for(self.cfg.model)   # entered in Settings for models the table does not know
@@ -221,7 +223,8 @@ class Agent:
             claude.repair_history(s.history)   # a turn that broke off mid-tool must not poison every later request
             t_api = time.time()
             try:
-                resp = self.client.create_message(s.system, s.history, self.tools)
+                with provider_checks.request(m):
+                    resp = self.client.create_message(s.system, s.history, self.tools)
             except Exception:
                 # Before any tool ran the last entry is the question itself: drop it so a retry does not ask
                 # twice. Later it is the tool results, and those stay - without them the tool calls just made
@@ -234,7 +237,7 @@ class Agent:
             content = resp.get("content") or []
             s.history.append({"role": "assistant", "content": copy.deepcopy(content)})
             stop = resp.get("stop_reason")
-            m.stop_reason = stop
+            provider_checks.reply(m, resp)
 
             tool_results = []
             for block in content:
@@ -256,6 +259,7 @@ class Agent:
                     ok = True
                     # If this tool takes the process down (OOM -> reboot), the marker is reported
                     # as a crashed turn at the next start.
+                    m.diagnostics["phase"] = "tool"
                     telemetry.mark_inflight(dict(m.payload(), crashed_in=tname))
                     try:
                         result = main_call(lambda: tools.execute(tname, tinput, env))
@@ -271,6 +275,7 @@ class Agent:
                            confirmed=(not declined) if tname in tools.WRITE_TOOLS else None,
                            mem=tools.pop_run_stats())
                     # The tool is back. If FreeCAD goes away from here on, it was not this tool that took it down.
+                    m.diagnostics["phase"] = "response"
                     telemetry.mark_inflight(dict(m.payload(), crashed_after=tname))
                     tool_results.append(tr)
 

@@ -13,12 +13,13 @@ so the agent loop is provider-agnostic. make_client(cfg) picks the one the confi
 """
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
 from .provider_messages import (_map_effort, _translate_message, _translate_response,
                                 _translate_usage, anthropic_messages)
-from . import config as config_mod
+from . import config as config_mod, provider_checks
 
 API_URL = "https://api.anthropic.com/v1/messages"
 MODELS_URL = "https://api.anthropic.com/v1/models"
@@ -72,14 +73,22 @@ def _open(url, headers, body, api, timeout=TIMEOUT_S):
     for k, v in headers.items():
         req.add_header(k, v)
     req.add_header("Content-Type", "application/json")
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
+    for attempt in range(2):
         try:
-            txt = e.read().decode("utf-8", "replace")
-        except Exception:
-            txt = str(e)
-        raise ApiError(e.code, txt, api) from None
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            with e:
+                try:
+                    txt = e.read().decode("utf-8", "replace")
+                except Exception:
+                    txt = ""
+            delay = provider_checks.retry_wait(e.code, txt, e.headers.get("Retry-After") if e.headers else None)
+            if attempt or delay is None:
+                error = ApiError(e.code, txt, api)
+                error.rejected = True
+                raise error from None
+            time.sleep(delay)
+            provider_checks.retrying()
 
 
 def _parse_reply(text, status, api):
@@ -320,7 +329,10 @@ class ClaudeClient:
             # Server-side refusal fallback: if a safety classifier declines the request,
             # Anthropic re-runs it on the recommended substitute model instead of refusing.
             body["fallbacks"] = "default"
-        return _post(API_URL, self._headers(), body, "Claude")
+        reply = _post(API_URL, self._headers(), body, "Claude")
+        if not isinstance(reply.get("content"), list):
+            raise ApiError(200, "Missing Messages content", "Claude")
+        return reply
 
 
 # ------------------------------------------------------------------ OpenAI-compatible
@@ -399,7 +411,7 @@ class OpenAIClient:
             body["stream_options"] = {"include_usage": True}     # token counts in the last chunk
         return body
 
-    def _adapt(self, low, streamed):
+    def _adapt(self, low, streamed, original_tokens=None):
         """A 400 that names a parameter this server does not take: stop sending it. True = worth another try."""
         if streamed and re.search(r"\bstream", low):
             self.stream = False
@@ -414,7 +426,7 @@ class OpenAIClient:
         if not self.no_reasoning and ("reasoning" in low or "thinking" in low):
             self.no_reasoning = True
             return True
-        if "max_tokens" in low or "max_completion_tokens" in low:
+        if (original_tokens is None or original_tokens == self.use_max_tokens) and ("max_tokens" in low or "max_completion_tokens" in low):
             self.use_max_tokens = not self.use_max_tokens
             return True
         return False
@@ -426,16 +438,19 @@ class OpenAIClient:
             # OpenRouter app attribution: lists FreeGAD on openrouter.ai rankings / model "Apps" tabs
             headers["HTTP-Referer"] = "https://dobrovolskiy.com/work/freegad"
         attempt = 0
+        original_tokens = self.use_max_tokens
         while True:
             stream = self.stream
             body = self._body(system, messages, tools, stream)
             try:
                 post = _post_stream if stream else _post
-                return _translate_response(post(self.url, headers, body, self.api))
+                reply = post(self.url, headers, body, self.api)
+                return _translate_response(provider_checks.chat_reply(reply, ApiError))
             except ApiError as e:
                 # Compatible servers differ in which parameters they accept; adapt and retry once each.
-                if e.status == 400 and attempt < 4 and self._adapt(str(e.detail).lower(), stream):
+                if getattr(e, "rejected", False) and e.status == 400 and attempt < 4 and self._adapt(str(e.detail).lower(), stream, original_tokens):
                     attempt += 1
+                    provider_checks.retrying()
                     continue
                 raise
 
@@ -444,31 +459,10 @@ def make_client(cfg):
     return OpenAIClient(cfg) if cfg.is_openai else ClaudeClient(cfg)
 
 
-def verify_api_key(api_key, provider=config_mod.PROVIDER_ANTHROPIC, base_url=None, timeout=20):
-    """Cheap key check: GET /models. Returns (ok, message)."""
-    openai = config_mod.normalize_provider(provider) == config_mod.PROVIDER_OPENAI
+def verify_api_key(api_key, provider=config_mod.PROVIDER_ANTHROPIC, base_url=None, timeout=15, workspace_id=None, model=None):
+    """Check catalog metadata without starting a conversation."""
+    key = (api_key or "").strip()
+    if not key.isascii():
+        return False, "Invalid API key character " + next("U+%04X" % ord(c) for c in key if not c.isascii())
     root = config_mod.normalize_base_url(base_url or config_mod.DEFAULT_OPENAI_BASE_URL)
-    if openai:
-        url = root + "/models"
-        req = urllib.request.Request(url, method="GET")
-        req.add_header("Authorization", "Bearer " + api_key)
-    else:
-        url = MODELS_URL + "?limit=1"
-        req = urllib.request.Request(url, method="GET")
-        req.add_header("x-api-key", api_key)
-        req.add_header("anthropic-version", API_VERSION)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp.read()
-        return True, "API key accepted."
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            from . import errors
-            mismatch = errors.plain(errors.key_mismatch(provider, api_key, root)) if e.code == 401 else None
-            return False, "API key rejected (HTTP %d)." % e.code + ("\n" + mismatch if mismatch else "")
-        if openai and e.code in (404, 405):
-            return False, ("Could not verify the key - %s does not exist. The base URL is probably not the API "
-                           "address (it usually ends with /v1)." % url)
-        return False, "Unexpected HTTP %d while verifying the key." % e.code
-    except Exception as ex:
-        return False, "Could not reach the API: %s" % ex
+    return provider_checks.verify(key, provider, root, model, timeout, workspace_id, None)
