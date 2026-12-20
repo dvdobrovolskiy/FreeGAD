@@ -1,12 +1,8 @@
 # FreeGAD — Use your AI agent to model in FreeCAD
 
-by Dmitriy Dobrovolskiy · https://dobrovolskiy.com/work/freegad · **Download for Windows:**
-https://dobrovolskiy.com/go/freegad-win?src=github (latest installer) · Free, AGPL-3.0
-
-<!-- TODO: hero screenshot of the docked chat panel next to a model (resources/media/hero.png)
-     and a 20-second GIF: sketch -> constraint -> measure -> edit with the confirmation dialog -->
-
-Open your project folder in Codex, Claude Code, or another local agent. FreeGAD lets it build a part in FreeCAD, measure the result, and save an editable model beside your sketches.
+1. Install extension
+2. Use any ai agent, claude, codex, deepseek, whatever. Prompt - connect to autocad with autogad`s local mcp server
+3. You good, agent will draw for you
 
 > Use FreeGAD. Check that you can see FreeCAD, then make an 80 × 50 × 4 mm mounting plate. Put a 5 mm diameter hole in each corner, with its centre 8 mm from both edges. Save it here as a new FreeCAD model.
 
